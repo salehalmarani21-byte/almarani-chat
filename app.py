@@ -1,8 +1,8 @@
 import streamlit as st
 
-st.set_page_config(page_title="دردشة المراني", page_icon="💬")
-st.title("💬 دردشة المراني")
-st.write("أهلاً فيك، اسألني أي شي!")
+st.set_page_config(page_title="الدردشة المراني", page_icon="💬")
+st.title("💬 الدردشة المراني")
+st.write("أهلاً بك في دردشة المراني!")
 
 if "messages" not in st.session_state:
     st.session_state.messages = []
@@ -11,13 +11,12 @@ for m in st.session_state.messages:
     with st.chat_message(m["role"]):
         st.write(m["content"])
 
-q = st.chat_input("اكتب رسالتك هنا...")
-
-if q:
-    st.session_state.messages.append({"role": "user", "content": q})
+prompt = st.chat_input("اكتب رسالتك هنا...")
+if prompt:
+    st.session_state.messages.append({"role": "user", "content": prompt})
     with st.chat_message("user"):
-        st.write(q)
-    reply = f"وصلتني رسالتك: {q} - هذا رد تجريبي من تطبيقك!"
+        st.write(prompt)
+    reply = "وصلتني رسالتك: " + prompt
     st.session_state.messages.append({"role": "assistant", "content": reply})
     with st.chat_message("assistant"):
         st.write(reply)
