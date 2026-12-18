@@ -35,7 +35,8 @@ def get_w(symbol):
                 b = b + 1
             else:
                 s = s + 1
-    return b, scoins = get_coins()
+    return b, s
+coins = get_coins()
 sym = st.selectbox("اختر العملة", coins)
 sym = coins[coins.index("BTC")] if sym == "" else sym
 if st.button("تحليل"):
