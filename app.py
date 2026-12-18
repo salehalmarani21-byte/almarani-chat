@@ -3,7 +3,7 @@ import requests
 import time
 st.set_page_config(layout="wide")
 st.title("رادار الحيتان - Binance")
-BASE = "https://api.binance.com"
+BASE = "https://data-api.binance.vision"
 def get_coins():
     r = requests.get(BASE + "/api/v3/exchangeInfo")
     d = r.json()
