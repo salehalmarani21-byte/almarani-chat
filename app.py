@@ -194,7 +194,7 @@ else:
     st.write("تابع الشريط الملون فوق - اخضر صاعد - احمر هابط - اصفر متوسط")
 
 if st.button("تحديث الآن"): st.rerun()
- def show2(sym,price,sup_all,res_all,b,s,mi,mo):
+    def show2(sym,price,sup_all,res_all,b,s,mi,mo):
     st.write(f"### {sym}")
     st.write(f"Price: {round(price,4)}")
     if b>s and b>=2:
