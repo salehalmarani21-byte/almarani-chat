@@ -111,7 +111,7 @@ def analyze_crypto(sym):
     rsi=100-(100/(1+gain/loss))
     st.write(f"RSI: {round(rsi,1)} | EMA50: {round(ema50,6)} | الدعم: {round(sup[0],6) if sup else 0} | المقاومة: {round(res[0],6) if res else 0}")
     st.line_chart(df["c"])
-    show(sym,price,sup,res,b,s,mi,mo,"عملة رقمية")
+    show2(sym,price,sup,res,b,s,mi,mo,"عملة رقمية")
 
 # --- 1. بحث عملة ---
 st.header("🔍 بحث عن عملة معينة")
@@ -193,4 +193,24 @@ else:
     st.header("اخبار السوق للزائر")
     st.write("تابع الشريط الملون فوق - اخضر صاعد - احمر هابط - اصفر متوسط")
 
-if st.button("تحديث الآن"): st.rerun()
+if st.button("تحديث الآن"): st.rerun()def show2(sym,price,sup_all,res_all,b,s,mi,mo):
+    st.write(f"### {sym}")
+    st.write(f"Price: {round(price,4)}")
+    if b>s and b>=2:
+        entry = price
+        stop = round(price*0.98,4)
+        t1 = round(price*1.02,4)
+        t2 = round(price*1.04,4)
+        t3 = round(price*1.06,4)
+        st.success("LONG - شراء")
+        st.table({"Level": ["Entry","TP1","TP2","TP3","SL"],"Price": [entry,t1,t2,t3,stop]})
+    elif s>b and s>=2:
+        entry = price
+        stop = round(price*1.02,4)
+        t1 = round(price*0.98,4)
+        t2 = round(price*0.96,4)
+        t3 = round(price*0.94,4)
+        st.warning("SHORT - بيع")
+        st.table({"Level": ["Entry","TP1","TP2","TP3","SL"],"Price": [entry,t1,t2,t3,stop]})
+    else:
+        st.info("لا توجد حيتان الان")
