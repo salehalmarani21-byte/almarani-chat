@@ -1,379 +1,311 @@
-import json
-import os
 from datetime import datetime
-import requests
+import html
+import os
 import pandas as pd
+from PIL import Image
+import requests
 import streamlit as st
 
+try:
+  from google import genai
+except Exception:
+  genai = None
+
+try:
+  import yfinance as yf
+except Exception:
+  yf = None
+
 st.set_page_config(
-    page_title="أبو صقر لتحليل العملات الرقمية",
+    page_title="أبو صقر لتحليل العملات والأسهم",
     page_icon="🦅",
     layout="wide",
 )
 
-# ================== إعدادات الأمان وتيليجرام ==================
-DEFAULT_TOKEN = "8915040299:AAFJDEMj3msS62T_qcBQEONBPtl78FEL-cI"
-DEFAULT_CHAT_ID = "8980683652"
-DEFAULT_ADMIN_CODE = "saqr2026"
-SUBSCRIPTIONS_FILE = "subscriptions_log.json"
-
 
 def get_secret(key: str, default: str = "") -> str:
-    try:
-        if key in st.secrets:
-            return str(st.secrets[key]).strip()
-    except Exception:
-        pass
-    return default.strip()
+  try:
+    if key in st.secrets:
+      val = str(st.secrets[key]).strip()
+      if val:
+        return val
+  except Exception:
+    pass
+  return os.getenv(key, default).strip()
 
 
-TELEGRAM_TOKEN = get_secret("TELEGRAM_TOKEN", DEFAULT_TOKEN)
-TELEGRAM_CHAT_ID = get_secret("TELEGRAM_CHAT_ID", DEFAULT_CHAT_ID)
-ADMIN_CODE = get_secret("ADMIN_PASSCODE", DEFAULT_ADMIN_CODE)
+def clean_telegram_token(token: str) -> str:
+  t = token.strip()
+  if t.lower().startswith("bot"):
+    t = t[3:].lstrip(":")
+  return t
 
 
-def send_telegram(text: str) -> tuple[bool, str]:
-    if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
-        return False, "بيانات تيليجرام غير مضبوطة."
-    url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
-    try:
-        r = requests.post(
-            url,
-            data={"chat_id": TELEGRAM_CHAT_ID, "text": text},
-            timeout=12,
-        )
-        if r.status_code == 200:
-            return True, "تم الإرسال إلى تيليجرام بنجاح."
-        return False, f"فشل الإرسال ({r.status_code}): {r.text}"
-    except Exception as e:
-        return False, f"حدث خطأ أثناء الإرسال: {e}"
+TELEGRAM_TOKEN = clean_telegram_token(get_secret("TELEGRAM_TOKEN", ""))
+TELEGRAM_CHAT_ID = get_secret("TELEGRAM_CHAT_ID", "8980683652")
+ADMIN_PASSCODE = get_secret("ADMIN_PASSCODE", "saqr2026")
+GEMINI_API_KEY = get_secret("GEMINI_API_KEY", "")
 
 
-# ================== إدارة سجل طلبات الاشتراك ==================
-def load_subscriptions() -> list[dict]:
-    if not os.path.exists(SUBSCRIPTIONS_FILE):
-        return []
-    try:
-        with open(SUBSCRIPTIONS_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-            return data if isinstance(data, list) else []
-    except Exception:
-        return []
+def send_telegram_message(text: str, parse_mode: str = "HTML"):
+  if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
+    return False, "ينقصك TELEGRAM_TOKEN أو TELEGRAM_CHAT_ID في Secrets."
+  url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
+  payload = {
+      "chat_id": TELEGRAM_CHAT_ID,
+      "text": text[:4090],
+      "parse_mode": parse_mode,
+      "disable_web_page_preview": True,
+  }
+  try:
+    res = requests.post(url, json=payload, timeout=15)
+    if res.status_code == 200:
+      return True, "تم إرسال الإشعار إلى تيليجرام بنجاح."
+    return False, f"فشل الإرسال ({res.status_code}): {res.text}"
+  except Exception as exc:
+    return False, f"خطأ في الاتصال بتيليجرام: {exc}"
 
 
-def save_subscriptions(records: list[dict]) -> None:
-    try:
-        with open(SUBSCRIPTIONS_FILE, "w", encoding="utf-8") as f:
-            json.dump(records, f, ensure_ascii=False, indent=2)
-    except Exception:
-        pass
-
-
-def add_subscription(full_name: str, contact: str, notes: str) -> dict:
-    records = load_subscriptions()
-    next_id = (max([r.get("id", 0) for r in records]) + 1) if records else 1
-    entry = {
-        "id": next_id,
-        "الاسم": full_name.strip(),
-        "التواصل": contact.strip(),
-        "ملاحظات": notes.strip() or "لا يوجد",
-        "الحالة": "قيد المراجعة",
-        "التاريخ": datetime.now().strftime("%Y-%m-%d %H:%M"),
-    }
-    records.append(entry)
-    save_subscriptions(records)
-    return entry
-
-
-# ================== جلب بيانات السوق ==================
 @st.cache_data(ttl=120)
-def fetch_markets_data(per_page: int = 100) -> list[dict]:
-    url = "https://api.coingecko.com/api/v3/coins/markets"
-    params = {
-        "vs_currency": "usd",
-        "order": "volume_desc",
-        "per_page": per_page,
-        "page": 1,
-        "sparkline": False,
-    }
+def fetch_binance_opportunities(limit: int = 6):
+  url = "https://api.binance.com/api/v3/ticker/24hr"
+  res = requests.get(url, timeout=15)
+  res.raise_for_status()
+  tickers = res.json()
+
+  rows = []
+  up_count = 0
+  down_count = 0
+  mid_count = 0
+
+  for item in tickers:
+    symbol = item.get("symbol", "")
+    if not symbol.endswith("USDT"):
+      continue
     try:
-        r = requests.get(url, params=params, timeout=15)
-        if r.status_code != 200:
-            return []
-        return r.json()
+      price = float(item.get("lastPrice", 0))
+      change = float(item.get("priceChangePercent", 0))
+      quote_vol = float(item.get("quoteVolume", 0))
     except Exception:
-        return []
+      continue
 
+    if price <= 0 or quote_vol <= 0:
+      continue
 
-def compute_market_sentiment(coins: list[dict]) -> dict:
-    if not coins:
-        return {"up": 0.0, "down": 0.0, "mid": 0.0, "label": "متوسط", "color": "#EAB308"}
-
-    up_count = down_count = mid_count = total = 0
-    for c in coins:
-        chg = c.get("price_change_percentage_24h")
-        if chg is None:
-            continue
-        total += 1
-        if chg >= 3.0:
-            up_count += 1
-        elif chg <= -3.0:
-            down_count += 1
-        else:
-            mid_count += 1
-
-    if total == 0:
-        return {"up": 0.0, "down": 0.0, "mid": 0.0, "label": "متوسط", "color": "#EAB308"}
-
-    up_pct = (up_count / total) * 100
-    down_pct = (down_count / total) * 100
-    mid_pct = (mid_count / total) * 100
-
-    if up_pct >= down_pct and up_pct >= mid_pct:
-        label, color = "صاعد", "#16A34A"
-    elif down_pct >= up_pct and down_pct >= mid_pct:
-        label, color = "هابط", "#DC2626"
+    if change >= 5:
+      up_count += 1
+    elif change <= -5:
+      down_count += 1
     else:
-        label, color = "متوسط", "#EAB308"
+      mid_count += 1
 
-    return {"up": up_pct, "down": down_pct, "mid": mid_pct, "label": label, "color": color}
+    liq_x = round(quote_vol / 1_000_000, 2)
+    rows.append({
+        "symbol": f"{symbol[:-4]}/USDT",
+        "price": price,
+        "change_pct": change,
+        "liquidity_x": liq_x,
+        "quote_vol": quote_vol,
+    })
+
+  total = max(up_count + down_count + mid_count, 1)
+  stats = {
+      "up_pct": (up_count / total) * 100,
+      "down_pct": (down_count / total) * 100,
+      "mid_pct": (mid_count / total) * 100,
+  }
+
+  df = pd.DataFrame(rows)
+  if df.empty:
+    return stats, []
+
+  df = df[df["change_pct"] > 0].sort_values(
+      by=["change_pct", "quote_vol"], ascending=[False, False]
+  )
+  return stats, df.head(limit).to_dict("records")
 
 
-def build_trade_plan(price: float, is_bullish: bool):
-    if is_bullish:
-        return "صاعدة 🟢", price * 0.985, price, price * 0.96, price * 1.05, price * 1.10
-    return "هابطة 🔴", price, price * 1.015, price * 1.04, price * 0.95, price * 0.90
+def format_saqr_telegram_summary(stats, opportunities, asset_label="العملات"):
+  lines = [
+      f"🦅 <b>ملخص أبو صقر — فرص السيولة الصاعدة ({html.escape(asset_label)})</b>",
+      (
+          f"🟢 صاعد: {stats['up_pct']:.1f}% | 🔴 هابط: {stats['down_pct']:.1f}%"
+          f" | 🟡 متوسط: {stats['mid_pct']:.1f}%"
+      ),
+      "━━━━━━━━━━━━━━",
+  ]
+  for i, coin in enumerate(opportunities, start=1):
+    price = float(coin["price"])
+    change = float(coin["change_pct"])
+    liq = float(coin["liquidity_x"])
+    fmt = ".6f" if price < 0.01 else (".4f" if price < 1 else ".2f")
+
+    entry_low = price * 0.97
+    entry_high = price
+    tp1 = price * 1.07
+    tp2 = price * 1.15
+    sl = price * 0.93
+
+    lines.append(
+        f"\n<b>{i}. {html.escape(str(coin['symbol']))}</b>\n"
+        f"• السعر الحالي: {price:{fmt}} ({change:+.2f}%)\n"
+        f"• السيولة الداخلة: {liq:.2f}x\n"
+        f"• 🎯 منطقة الدخول: {entry_low:{fmt}} - {entry_high:{fmt}}\n"
+        f"• ✅ الهدف الأول (TP1): {tp1:{fmt}}\n"
+        f"• ✅ الهدف الثاني (TP2): {tp2:{fmt}}\n"
+        f"• 🛑 وقف الخسارة (SL): {sl:{fmt}}\n"
+        "━━━━━━━━━━━━━━"
+    )
+  return "\n".join(lines)
 
 
-def find_coin(query: str, coins: list[dict]):
-    q = (query or "").strip().lower().replace("/usdt", "").replace("usdt", "")
-    if not q:
-        return None
-    for c in coins:
-        sym = str(c.get("symbol", "")).lower()
-        name = str(c.get("name", "")).lower()
-        cid = str(c.get("id", "")).lower()
-        if q == sym or q == cid or q in name:
-            return c
+def analyze_asset(symbol: str, asset_type: str = "crypto"):
+  if yf is None:
     return None
 
+  raw = symbol.upper().strip()
+  if not raw:
+    return None
 
-# ================== حالة الجلسة ==================
-if "admin_approved" not in st.session_state:
-    st.session_state.admin_approved = False
+  if asset_type == "crypto":
+    base = raw.replace("/USDT", "").replace("USDT", "").replace("-USD", "")
+    ticker = f"{base}-USD"
+  else:
+    ticker = raw
 
-# ================== التنقل بين الصفحتين ==================
-st.sidebar.title("التنقل")
-page = st.sidebar.radio("اختر الصفحة:", ["صفحة الزائر", "صفحة الإدارة (محمية)"])
+  df = yf.download(ticker, period="60d", interval="1h", progress=False)
+  if df is None or df.empty or len(df) < 50:
+    return None
 
-coins = fetch_markets_data(100)
-sentiment = compute_market_sentiment(coins)
+  close = df["Close"].squeeze()
+  high = df["High"].squeeze()
+  low = df["Low"].squeeze()
 
-# =========================================================
-# الصفحة 1: صفحة الزائر (مفتوحة)
-# =========================================================
+  price = float(close.iloc[-1])
+  ma20 = float(close.rolling(20).mean().iloc[-1])
+  ma50 = float(close.rolling(50).mean().iloc[-1])
+
+  tr = pd.concat(
+      [high - low, (high - close.shift()).abs(), (low - close.shift()).abs()],
+      axis=1,
+  ).max(axis=1)
+  atr = float(tr.rolling(14).mean().iloc[-1])
+  if atr <= 0:
+    atr = price * 0.02
+
+  fmt = ".6f" if price < 0.01 else (".4f" if price < 1 else ".2f")
+
+  if price > ma20 > ma50:
+    signal = "🟢 قابلة للشراء (Buy / Long)"
+    entry_low, entry_high = price - (0.3 * atr), price
+    tp1 = price + (1.5 * atr)
+    tp2 = price + (3.0 * atr)
+    sl = price - (1.2 * atr)
+    move_val = tp1 - price
+    move_pct = (move_val / price) * 100
+    est_time = "12 إلى 36 ساعة (تقدير حسب الزخم الحالي)"
+  elif price < ma20 < ma50:
+    signal = "🔴 قابلة للبيع (Sell / Short)"
+    entry_low, entry_high = price, price + (0.3 * atr)
+    tp1 = price - (1.5 * atr)
+    tp2 = price - (3.0 * atr)
+    sl = price + (1.2 * atr)
+    move_val = price - tp1
+    move_pct = (move_val / price) * 100
+    est_time = "12 إلى 36 ساعة (تقدير حسب الزخم الحالي)"
+  else:
+    signal = "🟡 محايدة — يُفضّل انتظار تأكيد الاختراق أو الكسر"
+    entry_low, entry_high = price - (0.4 * atr), price + (0.4 * atr)
+    tp1 = price + (1.0 * atr)
+    tp2 = price + (2.0 * atr)
+    sl = price - (1.0 * atr)
+    move_val = abs(tp1 - price)
+    move_pct = (move_val / price) * 100
+    est_time = "غير محدد (حركة عرضية)"
+
+  return {
+      "symbol": ticker,
+      "price": f"{price:{fmt}}",
+      "signal": signal,
+      "entry": f"{entry_low:{fmt}} - {entry_high:{fmt}}",
+      "tp1": f"{tp1:{fmt}}",
+      "tp2": f"{tp2:{fmt}}",
+      "sl": f"{sl:{fmt}}",
+      "move": f"{move_val:{fmt}} ({move_pct:.2f}%)",
+      "est_time": est_time,
+  }
+
+
+def analyze_trade_image(img: Image.Image) -> str:
+  if genai is None:
+    return "مكتبة google-genai غير مثبتة. أضفها إلى requirements.txt وأعد التشغيل."
+  if not GEMINI_API_KEY:
+    return "أضف GEMINI_API_KEY داخل Streamlit Secrets لتفعيل تحليل الصور."
+
+  client = genai.Client(api_key=GEMINI_API_KEY)
+  prompt = (
+      "أنت محلل فني محترف للعملات الرقمية والأسهم. حلل صورة الصفقة المرفوعة"
+      " بدقة واذكر:\n"
+      "1. نوع الصفقة (شراء/بيع)، السعر الحالي، الدخول، الرافعة إن وجدت،"
+      " الربح/الخسارة، ووقف الخسارة.\n"
+      "2. تقييم المخاطرة الحالية (خصوصاً القرب من التصفية أو كسر الدعوم).\n"
+      "3. خطة عملية واضحة للنجاح وتأمين الربح أو للخروج بأقل الخسائر."
+  )
+  response = client.models.generate_content(
+      model="gemini-2.5-flash",
+      contents=[img, prompt],
+  )
+  return response.text or "لم يتم إرجاع نص من التحليل."
+
+
+if "subscriptions" not in st.session_state:
+  st.session_state.subscriptions = []
+
+st.title("🦅 أبو صقر لتحليل العملات والأسهم")
+page = st.sidebar.radio("القسم", ["صفحة الزائر", "صفحة الإدارة"])
+
 if page == "صفحة الزائر":
-    st.markdown(
-        """
-        <div style="text-align:center; padding:14px; border-radius:12px; background:#111827; color:#F9FAFB; margin-bottom:14px;">
-            <h1 style="margin:0; font-size:30px;">🦅 أبو صقر لتحليل العملات الرقمية</h1>
-            <p style="margin:6px 0 0; color:#9CA3AF;">تحليل فوري لحالة السوق، فحص العملات، وطلبات الاشتراك</p>
-        </div>
-        """,
-        unsafe_allow_html=True,
+  st.subheader("🔎 بحث وتحليل عملة أو سهم")
+  c1, c2 = st.columns([1, 2])
+  with c1:
+    asset_mode = st.radio(
+        "نوع الأصل", ["عملة رقمية", "سهم"], horizontal=True
     )
+  with c2:
+    query = st.text_input("الرمز (مثال: BTC أو ETH أو AAPL أو NVDA)", "BTC")
 
-    c1, c2, c3 = st.columns(3)
-    with c1:
-        st.markdown(
-            f"""
-            <div style="background:#052e16; border:2px solid #16A34A; border-radius:10px; padding:14px; text-align:center;">
-                <div style="color:#86efac; font-size:16px;">السوق صاعد</div>
-                <div style="color:#22c55e; font-size:28px; font-weight:bold;">{sentiment['up']:.1f}%</div>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-    with c2:
-        st.markdown(
-            f"""
-            <div style="background:#450a0a; border:2px solid #DC2626; border-radius:10px; padding:14px; text-align:center;">
-                <div style="color:#fca5a5; font-size:16px;">السوق هابط</div>
-                <div style="color:#ef4444; font-size:28px; font-weight:bold;">{sentiment['down']:.1f}%</div>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-    with c3:
-        st.markdown(
-            f"""
-            <div style="background:#422006; border:2px solid #EAB308; border-radius:10px; padding:14px; text-align:center;">
-                <div style="color:#fde047; font-size:16px;">متوسط / عرضي</div>
-                <div style="color:#facc15; font-size:28px; font-weight:bold;">{sentiment['mid']:.1f}%</div>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-
-    st.markdown(
-        f"<p style='text-align:center; margin-top:10px;'>الحالة العامة الحالية: <b style='color:{sentiment['color']};'>{sentiment['label']}</b></p>",
-        unsafe_allow_html=True,
-    )
-
-    st.divider()
-
-    st.subheader("🔎 البحث عن عملة وتحليلها")
-    search_query = st.text_input("اكتب رمز العملة أو اسمها (مثال: BTC, ETH, SOL, ADA)")
-    if search_query:
-        coin = find_coin(search_query, coins)
-        if not coin:
-            st.warning("لم يتم العثور على العملة ضمن أول 100 عملة. جرّب رمزاً آخر.")
-        else:
-            price = float(coin.get("current_price") or 0)
-            chg_24h = float(coin.get("price_change_percentage_24h") or 0)
-            vol = float(coin.get("total_volume") or 0)
-            direction, e_low, e_high, sl, tp1, tp2 = build_trade_plan(price, chg_24h >= 0)
-
-            st.success(f"{coin.get('name')} ({str(coin.get('symbol', '')).upper()}/USDT) — الاتجاه: {direction}")
-            m1, m2, m3 = st.columns(3)
-            m1.metric("السعر الحالي", f"${price:,.4f}")
-            m2.metric("التغير 24 ساعة", f"{chg_24h:+.2f}%")
-            m3.metric("حجم التداول 24 ساعة", f"${vol:,.0f}")
-
-            st.write(f"**منطقة الدخول:** `{e_low:.4f}` - `{e_high:.4f}`")
-            st.write(f"**وقف الخسارة (SL):** `{sl:.4f}`")
-            st.write(f"**الهدف الأول (TP1):** `{tp1:.4f}` | **الهدف الثاني (TP2):** `{tp2:.4f}`")
-
-            if st.button("📩 إرسال تحليل هذه العملة إلى تيليجرام (عند الطلب)"):
-                msg = (
-                    f"🦅 تحليل {coin.get('name')} ({str(coin.get('symbol', '')).upper()}/USDT)\n"
-                    f"الاتجاه: {direction}\n"
-                    f"السعر: {price:.4f} ({chg_24h:+.2f}%)\n"
-                    f"الدخول: {e_low:.4f} - {e_high:.4f}\n"
-                    f"SL: {sl:.4f} | TP1: {tp1:.4f} | TP2: {tp2:.4f}"
-                )
-                ok, info = send_telegram(msg)
-                st.toast(info) if ok else st.error(info)
-
-    st.divider()
-
-    st.subheader("📝 طلب الاشتراك في البرنامج")
-    with st.form("subscription_form", clear_on_submit=True):
-        full_name = st.text_input("الاسم الكامل")
-        telegram_user = st.text_input("معرف تيليجرام أو رقم التواصل")
-        notes = st.text_area("ملاحظات (اختياري)")
-        submitted = st.form_submit_button("إرسال طلب الاشتراك")
-
-        if submitted:
-            if not full_name.strip() or not telegram_user.strip():
-                st.error("يرجى إدخال الاسم ووسيلة التواصل.")
-            else:
-                saved = add_subscription(full_name, telegram_user, notes)
-                req_msg = (
-                    f"📥 طلب اشتراك جديد #{saved['id']} - أبو صقر\n"
-                    f"الاسم: {saved['الاسم']}\n"
-                    f"التواصل: {saved['التواصل']}\n"
-                    f"ملاحظات: {saved['ملاحظات']}\n"
-                    f"التاريخ: {saved['التاريخ']}"
-                )
-                ok, info = send_telegram(req_msg)
-                if ok:
-                    st.success("تم تسجيل طلبك وإرساله إلى تيليجرام بنجاح.")
-                else:
-                    st.warning(f"تم حفظ الطلب في السجل، لكن تعذر إرساله لتيليجرام: {info}")
-
-# =========================================================
-# الصفحة 2: صفحة الإدارة (محمية بموافقتك / رمزك السري)
-# =========================================================
-else:
-    st.header("🔐 صفحة الإدارة ونقاط البرنامج")
-
-    if not st.session_state.admin_approved:
-        code_input = st.text_input("أدخل رمز الموافقة للدخول:", type="password")
-        if st.button("تأكيد الدخول"):
-            if code_input == ADMIN_CODE:
-                st.session_state.admin_approved = True
-                st.rerun()
-            else:
-                st.error("الرمز غير صحيح. لا يُسمح بالدخول إلا بموافقتك.")
-        st.stop()
-
-    col_top1, col_top2 = st.columns([3, 1])
-    with col_top1:
-        st.success("تم التحقق — أنت الآن في لوحة نقاط البرنامج.")
-    with col_top2:
-        if st.button("قفل الصفحة"):
-            st.session_state.admin_approved = False
-            st.rerun()
-
-    st.subheader("📋 سجل طلبات الاشتراك")
-    records = load_subscriptions()
-    if records:
-        st.dataframe(pd.DataFrame(records), use_container_width=True)
-
-        ids = [r["id"] for r in records]
-        selected_id = st.selectbox("اختر رقم الطلب لتحديث حالته:", ids)
-        new_status = st.selectbox("الحالة الجديدة:", ["قيد المراجعة", "مقبول", "مرفوض"])
-
-        col_a, col_b = st.columns(2)
-        with col_a:
-            if st.button("حفظ الحالة"):
-                for r in records:
-                    if r["id"] == selected_id:
-                        r["الحالة"] = new_status
-                save_subscriptions(records)
-                st.success("تم تحديث حالة الطلب.")
-                st.rerun()
-        with col_b:
-            if st.button("إرسال تفاصيل الطلب لتيليجرام (عند الطلب)"):
-                target = next((r for r in records if r["id"] == selected_id), None)
-                if target:
-                    msg = (
-                        f"📌 متابعة طلب اشتراك #{target['id']}\n"
-                        f"الاسم: {target['الاسم']}\n"
-                        f"التواصل: {target['التواصل']}\n"
-                        f"الحالة: {target['الحالة']}"
-                    )
-                    ok, info = send_telegram(msg)
-                    st.success(info) if ok else st.error(info)
+  if st.button("تحليل الأصل الآن"):
+    atype = "crypto" if asset_mode == "عملة رقمية" else "stock"
+    with st.spinner("جاري تحليل البيانات..."):
+      res = analyze_asset(query, atype)
+    if res:
+      st.info(f"**الإفادة:** {res['signal']}")
+      m1, m2, m3, m4 = st.columns(4)
+      m1.metric("السعر الحالي", res["price"])
+      m2.metric("منطقة الدخول", res["entry"])
+      m3.metric("الأهداف (TP1 / TP2)", f"{res['tp1']} | {res['tp2']}")
+      m4.metric("وقف الخسارة (SL)", res["sl"])
+      st.write(f"**التوقع الرقمي للحركة:** {res['move']}")
+      st.write(f"**الوقت المتوقع:** {res['est_time']}")
+      st.caption(
+          "تنبيه: التقدير الرقمي والزمني مبني على مؤشرات فنية سابقة وليس"
+          " توصية استثمارية ملزمة."
+      )
     else:
-        st.info("لا توجد طلبات اشتراك مسجلة حتى الآن.")
+      st.error("تعذر جلب بيانات الرمز. تحقق من كتابته أو أعد المحاولة.")
 
-    st.divider()
+  st.divider()
+  st.subheader("📊 فرص السيولة الصاعدة (عملات)")
+  try:
+    stats, opps = fetch_binance_opportunities(limit=6)
+    s1, s2, s3 = st.columns(3)
+    s1.metric("صاعد", f"{stats['up_pct']:.1f}%")
+    s2.metric("هابط", f"{stats['down_pct']:.1f}%")
+    s3.metric("متوسط", f"{stats['mid_pct']:.1f}%")
+    if opps:
+      st.dataframe(pd.DataFrame(opps), use_container_width=True)
+  except Exception as exc:
+    st.warning(f"تعذر تحديث جدول السيولة حالياً: {exc}")
 
-    st.subheader("⚙️ نقاط التحكم والفرص")
-    min_change = st.slider("الحد الأدنى للصعود خلال 24 ساعة (%)", 1.0, 30.0, 5.0, 0.5)
-    vol_mult = st.slider("مضاعف السيولة المطلوب", 1.0, 5.0, 2.0, 0.25)
-
-    filtered = []
-    for c in coins:
-        price = float(c.get("current_price") or 0)
-        chg = float(c.get("price_change_percentage_24h") or 0)
-        vol = float(c.get("total_volume") or 0)
-        mcap = float(c.get("market_cap") or 1)
-        ratio = vol / max(mcap * 0.05, 1)
-        if price > 0 and chg >= min_change and ratio >= vol_mult:
-            filtered.append({
-                "العملة": f"{str(c.get('symbol', '')).upper()}/USDT",
-                "السعر": round(price, 4),
-                "التغير %": round(chg, 2),
-                "مضاعف السيولة": round(ratio, 2),
-            })
-
-    if filtered:
-        st.dataframe(pd.DataFrame(filtered), use_container_width=True)
-    else:
-        st.info("لا توجد عملات مطابقة للشروط الحالية.")
-
-    st.subheader("📤 إرسال إشعار تيليجرام عند الطلب")
-    if st.button("إرسال ملخص السوق والفرص الآن"):
-        lines = [
-            "🦅 ملخص أبو صقر (عند الطلب):",
-            f"صاعد: {sentiment['up']:.1f}% | هابط: {sentiment['down']:.1f}% | متوسط: {sentiment['mid']:.1f}%",
-        ]
-        for row in filtered[:5]:
-            lines.append(
-                f"• {row['العملة']}: {row['السعر']} ({row['التغير %']:+.2f}%) | سيولة {row['مضاعف السيولة']}x"
-            )
-        ok, info = send_telegram("\n".join(lines))
-        st.success(info) if ok else st.error(info)
+  st.divider()
+  st.subheader("📩 طلب اشتراك")
