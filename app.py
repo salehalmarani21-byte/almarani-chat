@@ -422,4 +422,45 @@ with tab_visitor:
     sym_query = st.text_input("بحث سريع عن عملة (مثال: BTC أو HOME)", value="BTC")
     if sym_query:
         df_h, src_h = fetch_asset_history(sym_query)
-        if df_h is not None and "
+        
+   if df_h is not None and "Close" in df_h:
+            st.caption(f"المصدر: {src_h}")
+            st.line_chart(df_h["Close"].tail(100))
+ else:
+            st.warning("تعذر جلب تاريخ هذه العملة من المصادر المتاحة.")
+
+with tab_admin:
+    if not st.session_state.is_admin:
+        code = st.text_input("رمز الدخول للإدارة", type="password")
+        if st.button("دخول"):
+            if code == ADMIN_PASSCODE:
+                st.session_state.is_admin = True
+                st.rerun()
+            else:
+                st.error("رمز الدخول غير صحيح.")
+    else:
+        st.success("تم تسجيل الدخول كمشرف.")
+        asset_lbl = "العقود" if market_mode == "futures" else "الفوري"
+        if st.button("🔄 تحديث لحظي وإرسال الملخص (تجاوز الكاش)"):
+            st.session_state.cache_bust += 1
+            st.cache_data.clear()
+            st_now, opps_now = fetch_liquidity_opportunities(
+                limit=int(limit_n),
+                market=market_mode,
+                cache_bust=st.session_state.cache_bust,
+            )
+            msg = format_saqr_telegram_summary(st_now, opps_now, asset_label=asset_lbl)
+            ok, info = send_telegram_message(msg)
+            (st.success if ok else st.error)(info)
+
+with tab_ai:
+    uploaded = st.file_uploader("ارفع صورة الشارت", type=["png", "jpg", "jpeg", "webp"])
+    prompt_txt = st.text_area(
+        "تعليمات التحليل",
+        value="حلل هذا الشارت فنياً: الاتجاه، الدعم والمقاومة، منطقة دخول محتملة، هدف، ووقف خسارة.",
+    )
+    if uploaded and st.button("تحليل الصورة"):
+        img = Image.open(uploaded)
+        st.image(img, use_container_width=True)
+        with st.spinner("جاري التحليل..."):
+            st.markdown(analyze_gemini_image(img, prompt_txt))
