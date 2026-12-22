@@ -285,10 +285,7 @@ def _fetch_binance_klines(symbol: str, interval: str = "1h", limit: int = 120):
         except Exception:
             continue
     return None, None
-
-
-
-        if search_res.status_code != 200:
+    if search_res.status_code != 200:
             return None, None
         coins = search_res.json().get("coins") or []
         if not coins:
