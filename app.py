@@ -287,20 +287,34 @@ def _fetch_binance_klines(symbol: str, interval: str = "1h", limit: int = 120):
     return None, None
 
 
-def _fetch_coingecko_history(symbol: str):
-    base = (
-        symbol.upper()
-        .replace("/USDT", "")
-        .replace("USDT", "")
-        .replace("-USD", "")
-        .strip()
-    )
-    headers = {"User-Agent": "Mozilla/5.0"}
-    try:
-        search_res = requests.get(
-            "https://api.coingecko.com/api/v3/search",
-            params={"query": base},
+def         if search_res.status_code != 200:
+            return None, None
+        coins = search_res.json().get("coins") or []
+        if not coins:
+            return None, None
+        coin_id = coins[0].get("id")
+        if not coin_id:
+            return None, None
+
+        chart_res = requests.get(
+            f"https://api.coingecko.com/api/v3/coins/{coin_id}/market_chart",
+            params={"vs_currency": "usd", "days": "30"},
             headers=headers,
-            timeout=10,
+            timeout=12,
         )
-        if search
+        if chart_res.status_code != 200:
+            return None, None
+        prices = chart_res.json().get("prices") or []
+        if len(prices) < 30:
+            return None, None
+        closes = pd.Series([float(p[1]) for p in prices], dtype=float)
+        df = pd.DataFrame({
+            "Open": closes,
+            "High": closes,
+            "Low": closes,
+            "Close": closes,
+        })
+        return df, f"CoinGecko ({base})"
+    except Exception:
+        return None, None
+
