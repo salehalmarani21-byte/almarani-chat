@@ -320,4 +320,106 @@ def _fetch_coingecko_history(symbol: str):
         )
         if chart_res.status_code != 200:
             return None, None
-        prices = chart_res.json().get("prices")
+        prices = chart_res.json().get("prices") or []
+        if len(prices) < 30:
+            return None, None
+        closes = pd.Series([float(p[1]) for p in prices], dtype=float)
+        df = pd.DataFrame({
+            "Open": closes,
+            "High": closes,
+            "Low": closes,
+            "Close": closes,
+        })
+        return df, f"CoinGecko ({base})"
+    except Exception:
+        return None, None
+
+
+def fetch_asset_history(symbol: str, interval: str = "1h"):
+    df, src = _fetch_binance_klines(symbol, interval=interval, limit=120)
+    if df is not None:
+        return df, src
+    df, src = _fetch_coingecko_history(symbol)
+    if df is not None:
+        return df, src
+    if yf is not None:
+        try:
+            ticker = symbol.upper().replace("/", "-")
+            if not ticker.endswith("-USD") and ticker.endswith("USDT"):
+                ticker = ticker[:-4] + "-USD"
+            hist = yf.Ticker(ticker).history(period="1mo", interval="1h")
+            if hist is not None and not hist.empty and len(hist) >= 20:
+                return hist, f"Yahoo Finance ({ticker})"
+        except Exception:
+            pass
+    return None, None
+
+
+def analyze_gemini_image(image: Image.Image, prompt: str) -> str:
+    if not GEMINI_API_KEY or genai is None:
+        return "يلزم ضبط GEMINI_API_KEY في Secrets وتثبيت حزمة google-genai."
+    try:
+        client = genai.Client(api_key=GEMINI_API_KEY)
+        resp = client.models.generate_content(
+            model="gemini-2.5-flash",
+            contents=[image, prompt],
+        )
+        return resp.text or "لم يتم إرجاع نص من Gemini."
+    except Exception as exc:
+        return f"تعذر تحليل الصورة: {exc}"
+
+
+if "cache_bust" not in st.session_state:
+    st.session_state.cache_bust = 0
+if "is_admin" not in st.session_state:
+    st.session_state.is_admin = False
+
+st.title("🦅 أبو صقر لتحليل العملات والأسهم")
+
+tab_visitor, tab_admin, tab_ai = st.tabs([
+    "📊 لوحة الزائر والسيولة",
+    "🔐 الإدارة وتنبيهات تيليجرام",
+    "🖼️ تحليل شارت بالذكاء الاصطناعي",
+])
+
+with tab_visitor:
+    col_m, col_n, col_btn = st.columns([2, 1, 1])
+    with col_m:
+        market_mode = st.selectbox(
+            "السوق",
+            ["futures", "spot"],
+            format_func=lambda x: "عقود (Futures)" if x == "futures" else "فوري (Spot)",
+        )
+    with col_n:
+        limit_n = st.number_input("عدد الفرص", min_value=3, max_value=15, value=6)
+    with col_btn:
+        st.write("")
+        if st.button("🔄 تحديث لحظي", use_container_width=True):
+            st.session_state.cache_bust += 1
+            st.cache_data.clear()
+
+    stats, opps = fetch_liquidity_opportunities(
+        limit=int(limit_n),
+        market=market_mode,
+        cache_bust=st.session_state.cache_bust,
+    )
+    st.caption(f"🕒 التحديث: {stats['fetched_at']} | المصدر: {stats['source']}")
+
+    c1, c2, c3 = st.columns(3)
+    c1.metric("صاعد", f"{stats['up_pct']:.1f}%")
+    c2.metric("هابط", f"{stats['down_pct']:.1f}%")
+    c3.metric("متوسط", f"{stats['mid_pct']:.1f}%")
+
+    if opps:
+        st.dataframe(
+            pd.DataFrame(opps)[["symbol", "price", "change_pct", "liquidity_x"]],
+            use_container_width=True,
+        )
+    else:
+        st.info("لا توجد فرص صاعدة متاحة حالياً أو تعذر جلب البيانات.")
+
+    st.divider()
+    sym_query = st.text_input("بحث سريع عن عملة (مثال: BTC أو HOME)", value="BTC")
+    if sym_query:
+        df_h, src_h = fetch_asset_history(sym_query)
+        if df_h is not None and "
