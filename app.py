@@ -420,14 +420,14 @@ with tab_visitor:
 
     st.divider()
     sym_query = st.text_input("بحث سريع عن عملة (مثال: BTC أو HOME)", value="BTC")
-    if sym_query:
+        if sym_query:
         df_h, src_h = fetch_asset_history(sym_query)
-        
-   if df_h is not None and "Close" in df_h:
+        if df_h is not None and "Close" in df_h:
             st.caption(f"المصدر: {src_h}")
             st.line_chart(df_h["Close"].tail(100))
- else:
+        else:
             st.warning("تعذر جلب تاريخ هذه العملة من المصادر المتاحة.")
+
 
 with tab_admin:
     if not st.session_state.is_admin:
