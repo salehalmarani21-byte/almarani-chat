@@ -1,0 +1,245 @@
+from datetime import datetime
+import html
+import os
+import pandas as pd
+import requests
+import streamlit as st
+from PIL import Image
+
+try:
+    from google import genai
+except Exception:
+    genai = None
+try:
+    import yfinance as yf
+except Exception:
+    yf = None
+
+st.set_page_config(page_title="أبو صقر لتحليل العملات", page_icon="🦅", layout="wide")
+
+# ============ 1. الإعدادات - من Secrets فقط، بدون قيم افتراضية خطيرة ============
+def get_secret(key: str) -> str:
+    try:
+        if key in st.secrets:
+            return str(st.secrets[key]).strip()
+    except Exception:
+        pass
+    return os.getenv(key, "").strip()
+
+TELEGRAM_TOKEN = get_secret("TELEGRAM_TOKEN").removeprefix("bot").lstrip(":")
+TELEGRAM_CHAT_ID = get_secret("TELEGRAM_CHAT_ID")
+ADMIN_PASSCODE = get_secret("ADMIN_PASSCODE")
+GEMINI_API_KEY = get_secret("GEMINI_API_KEY")
+
+# ============ 2. تيليجرام ============
+def send_telegram_message(text: str):
+    if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
+        return False, "ينقصك TELEGRAM_TOKEN أو TELEGRAM_CHAT_ID في Secrets."
+    url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
+    try:
+        res = requests.post(url, json={
+            "chat_id": TELEGRAM_CHAT_ID,
+            "text": text[:4090],
+            "parse_mode": "HTML",
+            "disable_web_page_preview": True
+        }, timeout=15)
+        if res.status_code == 200:
+            return True, "تم الإرسال بنجاح."
+        return False, f"فشل ({res.status_code}): {res.text[:200]}"
+    except Exception as e:
+        return False, f"خطأ اتصال: {e}"
+
+# ============ 3. أدوات السوق ============
+def normalize_symbol(symbol: str) -> str:
+    s = symbol.upper().strip().replace(" ", "").replace("/", "")
+    if not s.endswith("USDT"):
+        s += "USDT"
+    return s
+
+def is_excluded(symbol: str) -> bool:
+    # إصلاح: نقارن الرمز الكامل فقط، وليس الـ base
+    bad = ("UPUSDT", "DOWNUSDT", "BULLUSDT", "BEARUSDT", "USDCUSDT", "FDUSDUSDT", "BUSDUSDT")
+    return symbol.endswith(bad)
+
+def get_klines(symbol: str, interval="1h", limit=50):
+    url = f"https://fapi.binance.com/fapi/v1/klines?symbol={symbol}&interval={interval}&limit={limit}"
+    try:
+        r = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=10)
+        if r.status_code != 200:
+            return None
+        data = r.json()
+        if len(data) < 25:
+            return None
+        df = pd.DataFrame(data, columns=["t","Open","High","Low","Close","Volume","ct","qav","tr","tbb","tbq","ig"])
+        for c in ["Open","High","Low","Close","Volume"]:
+            df[c] = df[c].astype(float)
+        return df
+    except Exception:
+        return None
+
+def evaluate_signal(change: float, price: float, ma20: float, vol_ratio: float) -> str:
+    # إصلاح منطق الإشارة: لا نطارد الصعود
+    if change >= 15:
+        return "مضخوخة - لا تدخل ⛔"
+    if change >= 4 and price > ma20 and vol_ratio >= 1.2:
+        return "شراء قوي 🟢"
+    if change > 1 and price > ma20:
+        return "متابعة 🟡"
+    if change <= -4:
+        return "بيع / حذر 🔴"
+    return "انتظار 🟡"
+
+@st.cache_data(ttl=60, show_spinner=False)
+def fetch_opportunities(limit=6, cache_bust=0):
+    _ = cache_bust
+    try:
+        res = requests.get("https://fapi.binance.com/fapi/v1/ticker/24hr",
+                           headers={"User-Agent": "Mozilla/5.0"}, timeout=10)
+        tickers = res.json()
+    except Exception:
+        return {}, []
+
+    candidates = []
+    up = down = mid = 0
+    for item in tickers:
+        sym = str(item.get("symbol","")).upper()
+        if not sym.endswith("USDT") or is_excluded(sym):
+            continue
+        try:
+            price = float(item.get("lastPrice",0))
+            change = float(item.get("priceChangePercent",0))
+            qvol = float(item.get("quoteVolume",0))
+        except Exception:
+            continue
+        if price <= 0 or qvol <= 0:
+            continue
+        if change >= 5: up += 1
+        elif change <= -5: down += 1
+        else: mid += 1
+        # نأخذ فقط الصاعدة المعتدلة للفحص، ونرفض المضخوخة من البداية
+        if 1 < change < 15:
+            candidates.append((sym, price, change, qvol))
+
+    total = max(up+down+mid, 1)
+    stats = {
+        "up_pct": up/total*100, "down_pct": down/total*100, "mid_pct": mid/total*100,
+        "fetched_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "source": "Binance Futures"
+    }
+
+    # ترتيب حسب الحجم، ونفحص أول 30 فقط حتى لا يعلق البرنامج
+    candidates = sorted(candidates, key=lambda x: x[3], reverse=True)[:30]
+    rows = []
+    for sym, price, change, qvol in candidates:
+        df = get_klines(sym)
+        if df is None:
+            continue
+        ma20 = df["Close"].rolling(20).mean().iloc[-1]
+        avg_vol = df["Volume"].rolling(20).mean().iloc[-1]
+        vol_ratio = df["Volume"].iloc[-1] / avg_vol if avg_vol else 0
+        signal = evaluate_signal(change, price, ma20, vol_ratio)
+        if "لا تدخل" in signal or signal == "انتظار 🟡":
+            continue
+        rows.append({
+            "symbol": f"{sym[:-4]}/USDT",
+            "signal": signal,
+            "price": price,
+            "change_pct": round(change,2),
+            "liquidity_x": round(qvol/1_000_000,2),
+            "vol_ratio": round(vol_ratio,2),
+            "entry": round(price*0.99, 6),
+            "tp1": round(price*1.04, 6),
+            "tp2": round(price*1.08, 6),
+            "sl": round(price*0.96, 6),
+        })
+        if len(rows) >= limit:
+            break
+
+    rows = sorted(rows, key=lambda x: x["change_pct"], reverse=True)
+    return stats, rows
+
+def format_telegram(stats, opps):
+    lines = [
+        f"🦅 <b>ملخص أبو صقر - فرص مصفاة</b>",
+        f"🕒 {html.escape(stats.get('fetched_at',''))} | {html.escape(stats.get('source',''))}",
+        f"🟢 صاعد: {stats['up_pct']:.1f}% | 🔴 هابط: {stats['down_pct']:.1f}% | 🟡 متوسط: {stats['mid_pct']:.1f}%",
+        "━━━━━━━━━━━━━━"
+    ]
+    for i, c in enumerate(opps, 1):
+        fmt = ".6f" if c["price"] < 0.01 else (".4f" if c["price"] < 1 else ".2f")
+        lines.append(
+            f"\n<b>{i}. {html.escape(c['symbol'])}</b> — {html.escape(c['signal'])}\n"
+            f"• السعر: {c['price']:{fmt}} ({c['change_pct']:+.2f}%) | الحجم: {c['vol_ratio']}x\n"
+            f"• 🎯 دخول: {c['entry']:{fmt}}\n"
+            f"• ✅ TP1: {c['tp1']:{fmt}} | TP2: {c['tp2']:{fmt}}\n"
+            f"• 🛑 SL: {c['sl']:{fmt}}\n━━━━━━━━━━━━━━"
+        )
+    return "\n".join(lines)
+
+# ============ 4. تحليل الصورة ============
+def analyze_image(image, prompt):
+    if not GEMINI_API_KEY or genai is None:
+        return "يلزم GEMINI_API_KEY في Secrets وتثبيت google-genai."
+    try:
+        client = genai.Client(api_key=GEMINI_API_KEY)
+        resp = client.models.generate_content(model="gemini-2.5-flash", contents=[image, prompt])
+        return resp.text or "لا يوجد رد."
+    except Exception as e:
+        return f"تعذر التحليل: {e}"
+
+# ============ 5. الواجهة ============
+if "cache_bust" not in st.session_state: st.session_state.cache_bust = 0
+if "is_admin" not in st.session_state: st.session_state.is_admin = False
+
+st.title("🦅 أبو صقر لتحليل العملات والأسهم")
+tab1, tab2, tab3 = st.tabs(["📊 لوحة الفرص", "🔐 الإدارة", "🖼️ تحليل شارت"])
+
+with tab1:
+    c1, c2 = st.columns([3,1])
+    with c1: limit_n = st.number_input("عدد الفرص", 3, 15, 6)
+    with c2:
+        st.write("")
+        if st.button("🔄 تحديث", use_container_width=True):
+            st.session_state.cache_bust += 1
+            st.cache_data.clear()
+
+    stats, opps = fetch_opportunities(int(limit_n), st.session_state.cache_bust)
+    if stats:
+        st.caption(f"🕒 {stats['fetched_at']} | المصدر: {stats['source']}")
+        m1, m2, m3 = st.columns(3)
+        m1.metric("صاعد", f"{stats['up_pct']:.1f}%")
+        m2.metric("هابط", f"{stats['down_pct']:.1f}%")
+        m3.metric("متوسط", f"{stats['mid_pct']:.1f}%")
+
+    if opps:
+        st.dataframe(pd.DataFrame(opps), use_container_width=True)
+    else:
+        st.info("لا توجد فرص مطابقة للشروط الآن. هذا طبيعي، أفضل من إعطائك عملات مضخوخة.")
+
+with tab2:
+    if not st.session_state.is_admin:
+        code = st.text_input("رمز الدخول", type="password")
+        if st.button("دخول"):
+            if ADMIN_PASSCODE and code == ADMIN_PASSCODE:
+                st.session_state.is_admin = True
+                st.rerun()
+            else:
+                st.error("الرمز غير صحيح أو غير مضبوط في Secrets.")
+    else:
+        st.success("تم الدخول كمشرف.")
+        if st.button("📩 إرسال الملخص الآن لتيليجرام"):
+            st.session_state.cache_bust += 1
+            st.cache_data.clear()
+            s2, o2 = fetch_opportunities(int(limit_n), st.session_state.cache_bust)
+            ok, info = send_telegram_message(format_telegram(s2, o2))
+            (st.success if ok else st.error)(info)
+
+with tab3:
+    uploaded = st.file_uploader("ارفع صورة الشارت", type=["png","jpg","jpeg","webp"])
+    prompt_txt = st.text_area("تعليمات التحليل",
+        value="حلل الشارت: الاتجاه، الدعم والمقاومة، هل السعر مضخوخ؟ لا تنصح بالشراء إذا صعد أكثر من 15% اليوم. أعط دخول وهدف ووقف.")
+    if uploaded and st.button("تحليل الصورة"):
+        img = Image.open(uploaded)
+        st.image(img, use_container_width=True)
+        with st.spinner("جاري التحليل..."):
+            st.markdown(analyze_image(img, prompt_txt))
