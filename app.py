@@ -420,7 +420,7 @@ with tab_visitor:
 
     st.divider()
     sym_query = st.text_input("بحث سريع عن عملة (مثال: BTC أو HOME)", value="BTC")
-        if sym_query:
+    if sym_query:
         df_h, src_h = fetch_asset_history(sym_query)
         if df_h is not None and "Close" in df_h:
             st.caption(f"المصدر: {src_h}")
